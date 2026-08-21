@@ -10,7 +10,7 @@ import os, re, sqlite3, json, sys, subprocess, textwrap, http.server, socketserv
 from pathlib import Path
 from typing import Optional
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 HOME = Path.home()
 KUMO_DIR = HOME / ".kumo"
 CONFIG_FILE = KUMO_DIR / "config.json"
@@ -19,6 +19,7 @@ INDEX_FILE = KUMO_DIR / "index.db"
 DEFAULT_CONFIG = {
     "roots": [],
     "free_llm": str(HOME / "free_llm.py"),
+    "anydoc2md": str(HOME / ".coomi" / "skills" / "anydoc2md" / "anydoc2md.js"),
     "slopcheck": str(HOME / "future-lab" / "slopcheck.py"),
     "persona": "cat",
 }
@@ -168,6 +169,30 @@ def cmd_persona(args):
     p = PERSONAS[name]
     print(f"{p['emoji']} 性格已切换为「{name}」\n   {p['greeting']}")
 
+def cmd_import(args):
+    if not args: print("用法: kumo import <文件路径>"); return
+    cfg = load_config()
+    src = Path(args[0]).expanduser().resolve()
+    if not src.exists(): print(f"⚠️ 文件不存在: {src}"); return
+    import_dir = HOME / "kumo-imports"
+    import_dir.mkdir(parents=True, exist_ok=True)
+    out_name = src.stem + ".md"
+    out_path = import_dir / out_name
+    if src.suffix.lower() == ".md":
+        out_path.write_text(src.read_text(encoding="utf-8", errors="replace"))
+    else:
+        anydoc = cfg.get("anydoc2md")
+        if not anydoc or not Path(anydoc).exists(): print("⚠️ 需要 anydoc2md.js"); return
+        try:
+            r = subprocess.run(["node", anydoc, str(src), "-o", str(out_path)], capture_output=True, text=True, timeout=60)
+            if r.returncode != 0: print(f"⚠️ 转换失败: {r.stderr or r.stdout}"); return
+        except Exception as e: print(f"⚠️ 转换异常: {e}"); return
+    import_root = str(import_dir)
+    if import_root not in cfg["roots"]: cfg["roots"].append(import_root); save_config(cfg)
+    engine = IndexEngine(); n = engine.rebuild(cfg["roots"]); engine.close()
+    p = get_persona(cfg)
+    print(f"{p['emoji']} 已导入: {src.name}\n  → {out_name}\n  知识库现共 {n} 篇文档")
+
 def cmd_web(args):
     cfg = load_config(); port = int(args[0]) if args else 8765
     engine = IndexEngine()
@@ -195,7 +220,7 @@ def main():
     if not args or args[0] in ("-h", "--help"): print(__doc__); sys.exit(0)
     if args[0] in ("-v", "--version"): print(f"kumo {__version__}"); sys.exit(0)
     ensure_config()
-    cmds = {"init": cmd_init, "search": cmd_search, "ask": cmd_ask, "scan": cmd_scan, "stats": cmd_stats, "check": cmd_check, "web": cmd_web, "persona": cmd_persona}
+    cmds = {"init": cmd_init, "search": cmd_search, "ask": cmd_ask, "scan": cmd_scan, "stats": cmd_stats, "check": cmd_check, "web": cmd_web, "persona": cmd_persona, "import": cmd_import}
     if args[0] in cmds: cmds[args[0]](args[1:])
     else: print(f"未知命令: {args[0]}")
 
