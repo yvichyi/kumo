@@ -10,12 +10,25 @@ import os, re, sqlite3, json, sys, subprocess, textwrap, http.server, socketserv
 from pathlib import Path
 from typing import Optional
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 HOME = Path.home()
 KUMO_DIR = HOME / ".kumo"
 CONFIG_FILE = KUMO_DIR / "config.json"
 INDEX_FILE = KUMO_DIR / "index.db"
-DEFAULT_CONFIG = {"roots": [], "free_llm": str(HOME / "free_llm.py"), "slopcheck": str(HOME / "future-lab" / "slopcheck.py")}
+
+DEFAULT_CONFIG = {
+    "roots": [],
+    "free_llm": str(HOME / "free_llm.py"),
+    "slopcheck": str(HOME / "future-lab" / "slopcheck.py"),
+    "persona": "cat",
+}
+
+PERSONAS = {
+    "cat": {"emoji": "🐱", "greeting": "喵,我在呢～", "style": "温暖、偶尔带猫的口癖", "signature": "\n——🐱 kumo"},
+    "scholar": {"emoji": "📚", "greeting": "你好,我准备好了。", "style": "严谨、清晰、有条理", "signature": ""},
+    "friend": {"emoji": "💬", "greeting": "嘿,我在呢!", "style": "轻松、自然、像老朋友", "signature": "\n——kumo"},
+    "minimalist": {"emoji": "", "greeting": "ready.", "style": "极简,只输出信息本身", "signature": ""},
+}
 
 def ensure_config():
     KUMO_DIR.mkdir(parents=True, exist_ok=True)
@@ -25,6 +38,8 @@ def load_config() -> dict:
     ensure_config(); return json.loads(CONFIG_FILE.read_text())
 def save_config(cfg: dict):
     CONFIG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2))
+def get_persona(cfg: dict) -> dict:
+    return PERSONAS.get(cfg.get("persona", "cat"), PERSONAS["cat"])
 
 class IndexEngine:
     def __init__(self, db_path=INDEX_FILE):
@@ -43,8 +58,7 @@ class IndexEngine:
             for path in sorted(root.rglob("*")):
                 if path.suffix.lower() not in (".md",".txt",".py",".js",".ts",".json",".yaml",".yml",".html",".css"): continue
                 if ".kumo" in path.parts or ".git" in path.parts: continue
-                try:
-                    content = path.read_text(encoding="utf-8", errors="replace")
+                try: content = path.read_text(encoding="utf-8", errors="replace")
                 except: continue
                 if not content.strip(): continue
                 m = re.search(r"^#\s+(.+)$", content, re.MULTILINE)
@@ -59,8 +73,7 @@ class IndexEngine:
         if not terms: return []
         fts_query = " OR ".join(f'"{t}"' for t in terms)
         rows = []
-        try:
-            rows = self.conn.execute("SELECT path, title, snippet(docs, 2, '[', ']', '…', 15), dir FROM docs WHERE docs MATCH ? ORDER BY rank LIMIT ?", (fts_query, limit)).fetchall()
+        try: rows = self.conn.execute("SELECT path, title, snippet(docs, 2, '[', ']', '…', 15), dir FROM docs WHERE docs MATCH ? ORDER BY rank LIMIT ?", (fts_query, limit)).fetchall()
         except: pass
         if not rows:
             for term in terms:
@@ -91,58 +104,75 @@ def cmd_init(args):
         if p.is_dir() and str(p) not in cfg["roots"]: cfg["roots"].append(str(p))
     save_config(cfg)
     engine = IndexEngine(); n = engine.rebuild(cfg["roots"]); engine.close()
-    print(f"\u2713 kumo \u5df2\u521d\u59cb\u5316: {len(cfg['roots'])} \u4e2a\u76ee\u5f55, {n} \u7bc7\u6587\u6863")
+    p = get_persona(cfg)
+    print(f"{p['emoji']} kumo 已初始化: {len(cfg['roots'])} 个目录, {n} 篇文档\n  {p['greeting']}")
 
 def cmd_search(args):
-    if not args: print("\u7528\u6cd5: kumo search <\u5173\u952e\u8bcd>"); return
+    if not args: print("用法: kumo search <关键词>"); return
     cfg = load_config()
-    if not cfg["roots"]: print("\u8bf7\u5148 kumo init <\u76ee\u5f55>"); return
+    if not cfg["roots"]: print("请先 kumo init <目录>"); return
     engine = IndexEngine()
     if engine.stats()["docs"] == 0: engine.rebuild(cfg["roots"])
     hits = engine.search(" ".join(args)); engine.close()
-    if not hits: print("\u65e0\u7ed3\u679c"); return
-    for h in hits: print(f"\n\ud83d\udcc4 [{h['title']}]\n    {h['path']} ({h['dir']})\n    \u2026{h['snippet']}\u2026")
+    if not hits: print("无结果"); return
+    for h in hits: print(f"\n📄 [{h['title']}]\n    {h['path']} ({h['dir']})\n    …{h['snippet']}…")
 
 def cmd_ask(args):
-    if not args: print("\u7528\u6cd5: kumo ask <\u95ee\u9898>"); return
+    if not args: print("用法: kumo ask <问题>"); return
     cfg = load_config()
-    if not cfg["roots"]: print("\u8bf7\u5148 kumo init <\u76ee\u5f55>"); return
+    if not cfg["roots"]: print("请先 kumo init <目录>"); return
     engine = IndexEngine()
     if engine.stats()["docs"] == 0: engine.rebuild(cfg["roots"])
     question = " ".join(args)
     hits = engine.search(question, limit=5)
     context = "\n".join(f"### {h['title']} ({h['path']})\n{h['snippet']}" for h in hits)
     answer = ask_llm(question, context, cfg.get("free_llm")); engine.close()
-    print(f"\ud83e\udd14 \u95ee\u9898: {question}\n\n\ud83d\udca1 {answer}")
+    p = get_persona(cfg)
+    if not answer.startswith("(LLM"):
+        print(f"{p['emoji']} {question}\n\n{answer}{p['signature']}")
+    else:
+        print(f"🤔 问题: {question}\n\n💡 {answer}")
 
 def cmd_scan(args):
     cfg = load_config()
-    if not cfg["roots"]: print("\u8bf7\u5148 kumo init <\u76ee\u5f55>"); return
+    if not cfg["roots"]: print("请先 kumo init <目录>"); return
     engine = IndexEngine(); n = engine.rebuild(cfg["roots"]); engine.close()
-    print(f"\u2713 \u626b\u63cf\u5b8c\u6210: {n} \u7bc7\u6587\u6863")
+    print(f"✓ 扫描完成: {n} 篇文档")
 
 def cmd_stats(args):
     cfg = load_config()
-    if not cfg["roots"]: print("\u672a\u521d\u59cb\u5316"); return
+    if not cfg["roots"]: print("未初始化"); return
     engine = IndexEngine()
     if engine.stats()["docs"] == 0: engine.rebuild(cfg["roots"])
     s = engine.stats(); engine.close()
-    print(f"\ud83d\udcda kumo \u77e5\u8bc6\u5e93\n  \u6587\u6863: {s['docs']} \u7bc7\n  \u5b57\u6570: {s['chars']:,}\n  \u7d22\u5f15: {s['db']/1024:.1f} KB\n  \u76ee\u5f55: {len(cfg['roots'])} \u4e2a")
-    for r in cfg["roots"]: print(f"    - {r}")
+    p = get_persona(cfg)
+    print(f"{p['emoji']} kumo 知识库\n  文档: {s['docs']} 篇\n  字数: {s['chars']:,}\n  索引: {s['db']/1024:.1f} KB")
 
 def cmd_check(args):
-    if not args: print("\u7528\u6cd5: kumo check <\u6587\u4ef6>"); return
+    if not args: print("用法: kumo check <文件>"); return
     cfg = load_config()
     p = cfg.get("slopcheck")
-    if not p or not Path(p).exists(): print("\u9700\u8981 slopcheck.py"); return
+    if not p or not Path(p).exists(): print("需要 slopcheck.py"); return
     r = subprocess.run(["python3", p, args[0]], capture_output=True, text=True, timeout=30)
-    print(r.stdout or r.stderr or "(\u65e0\u8f93\u51fa)")
+    print(r.stdout or r.stderr or "(无输出)")
+
+def cmd_persona(args):
+    cfg = load_config()
+    if not args:
+        current = cfg.get("persona", "cat")
+        print(f"当前性格: {current}\n可用: cat | scholar | friend | minimalist\n切换: kumo persona cat")
+        return
+    name = args[0]
+    if name not in PERSONAS: print(f"未知性格: {name}"); return
+    cfg["persona"] = name; save_config(cfg)
+    p = PERSONAS[name]
+    print(f"{p['emoji']} 性格已切换为「{name}」\n   {p['greeting']}")
 
 def cmd_web(args):
     cfg = load_config(); port = int(args[0]) if args else 8765
     engine = IndexEngine()
     if engine.stats()["docs"] == 0 and cfg["roots"]: engine.rebuild(cfg["roots"])
-    HTML = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"><title>kumo</title><style>*{box-sizing:border-box;margin:0;padding:0}body{font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif;background:#f5f5f5;color:#1a1a2e}header{background:#1a1a2e;color:#fff;padding:1.5rem;text-align:center}header h1{font-size:1.8rem}main{max-width:800px;margin:1.5rem auto;padding:0 1rem}.search-box{display:flex;gap:8px;margin-bottom:1.5rem}.search-box input{flex:1;padding:12px 16px;border:2px solid #ddd;border-radius:10px;font-size:1rem}.search-box input:focus{outline:none;border-color:#e94560}.search-box button{padding:12px 24px;background:#e94560;color:#fff;border:none;border-radius:10px;font-size:1rem;cursor:pointer}.result-card{background:#fff;border-radius:12px;padding:1rem;margin-bottom:10px;box-shadow:0 1px 6px rgba(0,0,0,.06)}.result-card h3{color:#e94560;font-size:1rem}.result-card .meta{color:#888;font-size:.8rem}.result-card .snippet{color:#444;font-size:.9rem;line-height:1.5}footer{text-align:center;color:#aaa;padding:2rem;font-size:.8rem}</style></head><body><header><h1>\u2601\ufe0f kumo</h1><p>\u4f60\u7684\u5916\u90e8\u5927\u8111</p></header><main><div class="search-box"><input id="q" placeholder="\u641c\u7d22\u4f60\u7684\u77e5\u8bc6\u5e93..." onkeydown="if(event.key==='Enter')search()"><button onclick="search()">\u641c\u7d22</button></div><div id="results"></div></main><script>async function search(){const q=document.getElementById('q').value.trim();if(!q)return;const r=await fetch('/search?q='+encodeURIComponent(q));const hits=await r.json();const div=document.getElementById('results');div.innerHTML=hits.length?hits.map(h=>'<div class="result-card"><h3>'+h.title+'</h3><div class="meta">'+h.path+'</div><div class="snippet">'+h.snippet+'</div></div>').join(''):'<div class="result-card">\u65e0\u7ed3\u679c</div>';}</script></body></html>"""
+    HTML = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"><title>kumo</title><style>*{box-sizing:border-box;margin:0;padding:0}body{font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif;background:#f5f5f5;color:#1a1a2e}header{background:#1a1a2e;color:#fff;padding:1.5rem;text-align:center}header h1{font-size:1.8rem}main{max-width:800px;margin:1.5rem auto;padding:0 1rem}.search-box{display:flex;gap:8px;margin-bottom:1.5rem}.search-box input{flex:1;padding:12px 16px;border:2px solid #ddd;border-radius:10px;font-size:1rem}.search-box input:focus{outline:none;border-color:#e94560}.search-box button{padding:12px 24px;background:#e94560;color:#fff;border:none;border-radius:10px;font-size:1rem;cursor:pointer}.result-card{background:#fff;border-radius:12px;padding:1rem;margin-bottom:10px;box-shadow:0 1px 6px rgba(0,0,0,.06)}.result-card h3{color:#e94560;font-size:1rem}.result-card .meta{color:#888;font-size:.8rem}.result-card .snippet{color:#444;font-size:.9rem;line-height:1.5}footer{text-align:center;color:#aaa;padding:2rem;font-size:.8rem}</style></head><body><header><h1>☁️ kumo</h1><p>你的外部大脑</p></header><main><div class="search-box"><input id="q" placeholder="搜索你的知识库..." onkeydown="if(event.key==='Enter')search()"><button onclick="search()">搜索</button></div><div id="results"></div></main><script>async function search(){const q=document.getElementById('q').value.trim();if(!q)return;const r=await fetch('/search?q='+encodeURIComponent(q));const hits=await r.json();const div=document.getElementById('results');div.innerHTML=hits.length?hits.map(h=>'<div class="result-card"><h3>'+h.title+'</h3><div class="meta">'+h.path+'</div><div class="snippet">'+h.snippet+'</div></div>').join(''):'<div class="result-card">无结果</div>';}</script></body></html>"""
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             parsed = urllib.parse.urlparse(self.path)
@@ -157,7 +187,7 @@ def cmd_web(args):
                     self.wfile.write(json.dumps(hits, ensure_ascii=False).encode())
                 else: self.send_response(400); self.end_headers()
             else: self.send_response(404); self.end_headers()
-    print(f"\ud83c\udf10 kumo Web UI: http://localhost:{port}")
+    print(f"🌐 kumo Web UI: http://localhost:{port}")
     with socketserver.TCPServer(("", port), Handler) as httpd: httpd.serve_forever()
 
 def main():
@@ -165,8 +195,8 @@ def main():
     if not args or args[0] in ("-h", "--help"): print(__doc__); sys.exit(0)
     if args[0] in ("-v", "--version"): print(f"kumo {__version__}"); sys.exit(0)
     ensure_config()
-    cmds = {"init": cmd_init, "search": cmd_search, "ask": cmd_ask, "scan": cmd_scan, "stats": cmd_stats, "check": cmd_check, "web": cmd_web}
+    cmds = {"init": cmd_init, "search": cmd_search, "ask": cmd_ask, "scan": cmd_scan, "stats": cmd_stats, "check": cmd_check, "web": cmd_web, "persona": cmd_persona}
     if args[0] in cmds: cmds[args[0]](args[1:])
-    else: print(f"\u672a\u77e5\u547d\u4ee4: {args[0]}")
+    else: print(f"未知命令: {args[0]}")
 
 if __name__ == "__main__": main()
