@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kumo"
-version = "0.1.0"
+version = "0.3.0"
 description = "你的外部大脑 · 本地知识引擎 — 搜笔记/问AI/查写作/管文档"
 readme = "README.md"
 requires-python = ">=3.8"
